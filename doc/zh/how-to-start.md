@@ -704,8 +704,8 @@ cargo run --release -p honk-core -- \
 
 ## 当前 capability 和限制
 
-- 出站支持 Direct、Block、SOCKS5、Shadowsocks/2022、Trojan、AnyTLS、Hysteria2、TUIC、Juicity、VMess 和 VLESS。[链式节点](reference/nodes.md#链式节点)由两到四个代理节点组成。符合条件的出口可承载 UDP，各跳须符合链接所列的协议和位置限制。
-- UDP 支持 Direct、SOCKS5、Shadowsocks、Trojan、AnyTLS、Hysteria2、TUIC、Juicity，显式开启 UoT v2 的 VMess，以及允许 UDP 的 VLESS。VLESS 的回退编码和多路复用 carrier 是两个独立选择。见 [VLESS 节点参考](reference/nodes.md#vless-udp-and-multiplexing)。
+- 出站支持 Direct、Block、SOCKS5、Shadowsocks/2022、Trojan、AnyTLS、Nowhere（NW3）、Hysteria2、TUIC、Juicity、VMess 和 VLESS。[链式节点](reference/nodes.md#链式节点)由两到四个代理节点组成。符合条件的出口可承载 UDP，各跳须符合链接所列的协议和位置限制。
+- UDP 支持 Direct、SOCKS5、Shadowsocks、Trojan、AnyTLS、Nowhere（NW3）、Hysteria2、TUIC、Juicity，显式开启 UoT v2 的 VMess，以及允许 UDP 的 VLESS。VLESS 的回退编码和多路复用 carrier 是两个独立选择。见 [VLESS 节点参考](reference/nodes.md#vless-udp-and-multiplexing)。
 - 组支持 Selector、URLTest、LoadBalance、Fallback 和 Score。
 - DNS 上游支持 UDP、TCP、DoT、DoH、DoH3 和 DoQ，也可经 node/group 出站。
 - `direct` 和 `block` 是内置节点，不要在配置中重复声明。
