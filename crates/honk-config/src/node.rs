@@ -7,7 +7,7 @@ mod ech;
 mod headers;
 mod nowhere;
 pub(crate) use nowhere::valid_domain as valid_nowhere_domain;
-pub use nowhere::{NowhereCarrier, NowhereCipher, NowhereConfig};
+pub use nowhere::{NowhereCarrier, NowhereCipher, NowhereConfig, NowhereGrade};
 mod protocol;
 mod validation;
 mod vless;
