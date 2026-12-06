@@ -12,6 +12,7 @@ pub(in crate::proxy::nowhere) enum SendOutcome {
 pub(in crate::proxy::nowhere) async fn send_packet<F, S>(
     flow: u32,
     next_packet_id: &mut u32,
+    address: &[u8],
     payload: &[u8],
     mut max_size: impl FnMut() -> Option<usize>,
     mut send: S,
@@ -23,13 +24,13 @@ where
     for _ in 0..2 {
         let mtu =
             max_size().ok_or_else(|| io::Error::other("Nowhere peer lacks DATAGRAM support"))?;
-        let packet = if payload.len().saturating_add(4) <= mtu {
+        let packet = if (address.len() + payload.len()).saturating_add(4) <= mtu {
             0
         } else {
             take_packet_id(next_packet_id)
         };
         let mut retry = false;
-        for frame in fragments(flow, packet, payload, mtu)? {
+        for frame in fragments(flow, packet, address, payload, mtu)? {
             match send(frame).await? {
                 SendOutcome::Sent => {}
                 SendOutcome::TooLarge => {
@@ -75,6 +76,7 @@ mod tests {
             send_packet(
                 2,
                 next,
+                &[],
                 payload,
                 || {
                     self.sizes
@@ -195,6 +197,7 @@ mod tests {
             let send = send_packet(
                 2,
                 &mut next,
+                &[],
                 &[0x55; 20],
                 || {
                     reads.set(reads.get() + 1);

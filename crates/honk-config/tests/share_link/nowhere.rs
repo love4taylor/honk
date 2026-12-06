@@ -12,7 +12,7 @@ fn official_nowhere_links_defaults_duplicates_and_ipv6() {
     let explicit = parse("?net=tcp&morph=1#Name%20one");
     assert_eq!(implicit.id, explicit.id);
     assert_eq!(
-        implicit.id.to_string(),
+        parse("?grade=full&cipher=chacha").id.to_string(),
         "83a830ad-c6e0-53ce-b347-a22bc9097fe7"
     );
     assert_eq!(explicit.name, "Name one");
@@ -20,7 +20,9 @@ fn official_nowhere_links_defaults_duplicates_and_ipv6() {
     assert_eq!(config.key, KEY);
     assert_eq!(config.carrier, NowhereCarrier::Tcp);
     assert!(config.morph);
-    assert_eq!(config.cipher, NowhereCipher::ChaCha);
+    assert_eq!(config.cipher, NowhereCipher::Aes);
+    assert_eq!(config.grade, NowhereGrade::Core);
+    assert_eq!(implicit.id, parse("?cipher=aes&grade=core").id);
     assert_eq!(
         parse("?net=udp&net=invalid&morph=0&morph=invalid")
             .nowhere()
@@ -84,25 +86,28 @@ fn nowhere_cipher_controls_identity_only_with_morph_enabled() {
     let default = parse("");
     let aes = parse("?%63ipher=chacha&cipher=%61es&cipher=%ZZ");
     assert_eq!(aes.nowhere().unwrap().cipher, NowhereCipher::Aes);
-    assert_ne!(aes.id, default.id);
+    assert_eq!(aes.id, default.id);
     assert_eq!(aes.id, parse("?cipher=aes").id);
     let chacha = parse("?cipher=chacha");
-    assert_eq!(chacha.id, default.id);
-    assert_eq!(chacha.outbound, default.outbound);
+    assert_ne!(chacha.id, default.id);
     assert_eq!(parse("?%63ipher=aes").id, default.id);
+    assert_eq!(
+        serde_json::to_value(&chacha).unwrap()["nowhere_cipher"],
+        "chacha"
+    );
     assert!(
-        serde_json::to_value(chacha)
+        serde_json::to_value(&default)
             .unwrap()
             .get("nowhere_cipher")
             .is_none()
     );
 
     let off = parse("?morph=0");
-    let off_aes = parse("?cipher=aes&morph=0");
+    let off_aes = parse("?cipher=chacha&morph=0");
     assert_eq!(off_aes.id, off.id);
     assert_eq!(off_aes.outbound, off.outbound);
     let mut flat = serde_json::to_value(&off).unwrap();
-    flat["nowhere_cipher"] = serde_json::json!("aes");
+    flat["nowhere_cipher"] = serde_json::json!("chacha");
     assert_eq!(
         serde_json::from_value::<Node>(flat).unwrap().outbound,
         off.outbound
@@ -122,8 +127,8 @@ fn nowhere_cipher_controls_identity_only_with_morph_enabled() {
 #[test]
 fn nowhere_grade_controls_identity_only_with_morph_enabled() {
     let default = parse("");
-    assert_eq!(default.nowhere().unwrap().grade, NowhereGrade::Full);
-    assert_eq!(parse("?grade=full").id, default.id);
+    assert_eq!(default.nowhere().unwrap().grade, NowhereGrade::Core);
+    assert_ne!(parse("?grade=full").id, default.id);
     assert_eq!(parse("?%67rade=core").id, default.id);
     assert!(
         serde_json::to_value(&default)
@@ -134,19 +139,30 @@ fn nowhere_grade_controls_identity_only_with_morph_enabled() {
 
     let core = parse("?%67rade=full&grade=%63ore&grade=%ZZ");
     assert_eq!(core.nowhere().unwrap().grade, NowhereGrade::Core);
-    assert_ne!(core.id, default.id);
+    assert_eq!(core.id, default.id);
     assert_eq!(core.id, parse("?grade=core").id);
-    let aes = parse("?cipher=aes");
-    assert_eq!(aes.id, parse("?cipher=aes&grade=full").id);
-    assert_ne!(aes.id, parse("?cipher=aes&grade=core").id);
-    assert_ne!(core.id, parse("?cipher=aes&grade=core").id);
+    let full = parse("?grade=full");
+    assert_eq!(
+        serde_json::to_value(&full).unwrap()["nowhere_grade"],
+        "full"
+    );
+    let identities = [
+        "",
+        "?cipher=chacha",
+        "?grade=full",
+        "?cipher=chacha&grade=full",
+    ]
+    .map(|suffix| parse(suffix).id)
+    .into_iter()
+    .collect::<std::collections::HashSet<_>>();
+    assert_eq!(identities.len(), 4);
 
     let off = parse("?morph=0");
-    let off_core = parse("?grade=core&morph=0");
+    let off_core = parse("?grade=full&morph=0");
     assert_eq!(off_core.id, off.id);
     assert_eq!(off_core.outbound, off.outbound);
     let mut flat = serde_json::to_value(&off).unwrap();
-    flat["nowhere_grade"] = serde_json::json!("core");
+    flat["nowhere_grade"] = serde_json::json!("full");
     assert_eq!(
         serde_json::from_value::<Node>(flat).unwrap().outbound,
         off.outbound
@@ -165,7 +181,7 @@ fn nowhere_grade_controls_identity_only_with_morph_enabled() {
 #[test]
 fn nowhere_round_trips_all_flat_storage_formats() {
     let node = parse(&format!(
-        "?net=udp&morph=1&grade=core&cipher=aes&sni=cert.example&pin={}#Test",
+        "?net=udp&morph=1&grade=full&cipher=chacha&sni=cert.example&pin={}#Test",
         "a".repeat(64)
     ));
     let json = serde_json::to_string(&node).unwrap();

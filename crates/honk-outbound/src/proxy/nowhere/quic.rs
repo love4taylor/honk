@@ -377,8 +377,7 @@ impl Client {
 
     pub(super) async fn quic_udp(
         &self,
-        request: &[u8],
-        target: SocketAddr,
+        target: wire::UdpTarget,
         deadline: Instant,
     ) -> anyhow::Result<Arc<Udp>> {
         let carrier = self
@@ -394,7 +393,7 @@ impl Client {
             let flow = Arc::new(Flow::new(Arc::downgrade(&state), id));
             state.flows.lock().insert(id, Arc::downgrade(&flow));
             let mut provisional = ProvisionalFlow(Some(Arc::clone(&flow)));
-            timeout_at(deadline, opening.setup(request, self.settings.connection_window)).await??;
+            timeout_at(deadline, opening.setup(wire::UDP_REQUEST, self.settings.connection_window)).await??;
             flow.ready.store(true, Ordering::Release);
             let (_, mut send, mut recv, _) = opening.into_parts();
             let control = Arc::clone(&flow);
@@ -490,12 +489,12 @@ pub(super) struct Udp {
     flow: Arc<Flow>,
     send_gate: Mutex<u32>,
     id: u32,
-    target: SocketAddr,
+    target: wire::UdpTarget,
 }
 impl std::fmt::Debug for Udp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NowhereQuicUdp")
-            .field("target", &self.target)
+            .field("target", &self.target.addr)
             .finish()
     }
 }
@@ -515,12 +514,26 @@ impl Drop for Udp {
 }
 
 impl Udp {
-    pub(super) async fn send_payload(&self, data: &[u8]) -> io::Result<()> {
+    pub(super) fn carrier_addr(&self) -> SocketAddr {
+        self.state.conn.remote_address()
+    }
+
+    pub(super) async fn send_payload(
+        &self,
+        destination: Option<(SocketAddr, Option<&str>)>,
+        data: &[u8],
+        admitted: Option<&AtomicBool>,
+    ) -> io::Result<()> {
+        let mut address = [0; wire::ADDRESS_MAX];
+        let address = self
+            .target
+            .body_address(destination, data.len(), &mut address)?;
         let mut packet = self.send_gate.lock().await;
         self.flow.check()?;
         datagram::send_packet(
             self.id,
             &mut packet,
+            address,
             data,
             || self.state.conn.max_datagram_size(),
             |frame| async move {
@@ -530,7 +543,12 @@ impl Udp {
                 self.flow.check()?;
                 tokio::select! {
                     result = self.state.conn.send_datagram_wait(frame) => match result {
-                        Ok(()) => Ok(datagram::SendOutcome::Sent),
+                        Ok(()) => {
+                            if let Some(admitted) = admitted {
+                                admitted.store(true, Ordering::Release);
+                            }
+                            Ok(datagram::SendOutcome::Sent)
+                        },
                         Err(quinn::SendDatagramError::TooLarge) => Ok(datagram::SendOutcome::TooLarge),
                         Err(error) => Err(io::Error::other(error)),
                     },
@@ -542,31 +560,28 @@ impl Udp {
         Ok(())
     }
     pub(super) async fn recv_payload(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let packet = loop {
+        loop {
             let notified = self.flow.available.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             self.flow.check()?;
-            if let Some(packet) = self.flow.queue.lock().pop_front() {
-                break packet;
+            let packet = self.flow.queue.lock().pop_front();
+            if let Some(packet) = packet {
+                if let Some(reply) = self.target.copy_reply(&packet.bytes, buf) {
+                    return Ok(reply);
+                }
+                tokio::task::consume_budget().await;
+            } else {
+                notified.await;
             }
-            notified.await;
-        };
-        if packet.bytes.len() > buf.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Nowhere receive buffer too small",
-            ));
         }
-        buf[..packet.bytes.len()].copy_from_slice(&packet.bytes);
-        Ok((packet.bytes.len(), self.target))
     }
 }
 
 #[async_trait]
 impl PacketTransport for Udp {
     fn relay_addr(&self) -> SocketAddr {
-        self.target
+        self.target.addr
     }
     fn send_timeout(&self) -> Duration {
         self.state.health.send_timeout()
@@ -598,7 +613,7 @@ impl PacketTransport for Udp {
         self.state.health.is_stalled()
     }
     async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.send_payload(data).await
+        self.send_payload(None, data, None).await
     }
     async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.recv_payload(buf).await
@@ -641,7 +656,7 @@ mod tests {
             &budget,
             &state.reassembly,
         );
-        let frames: Vec<_> = datagram::fragments(2, 1, &vec![0; 3500], 1200)
+        let frames: Vec<_> = datagram::fragments(2, 1, &[], &vec![0; 3500], 1200)
             .unwrap()
             .collect();
         flow.receive(frames[0].clone(), &budget, &state.reassembly);
@@ -723,7 +738,7 @@ mod tests {
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut original = client
-            .quic_flow(&wire::request(target, None, false).unwrap(), deadline)
+            .quic_flow(&wire::request(target, None).unwrap(), deadline)
             .await
             .unwrap();
         let (old, old_state) = client.connection(Duration::from_secs(2)).await.unwrap();
@@ -748,7 +763,7 @@ mod tests {
         refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let result = opening
             .setup(
-                &wire::request(refused.local_addr().unwrap(), None, false).unwrap(),
+                &wire::request(refused.local_addr().unwrap(), None).unwrap(),
                 client.settings.connection_window,
             )
             .await;

@@ -69,8 +69,8 @@ Flat structured input requires `name`, `protocol`, `address` and `port`, even wh
 | `nowhere_key` | string? | `null` | The Nowhere key from the share-link userinfo. Required for Nowhere and exactly 32 lowercase hexadecimal characters. |
 | `nowhere_net` | `NowhereCarrier` | `"tcp"` | `net=tcp` uses TLS over TCP and `net=udp` uses QUIC over UDP. Both carry TCP and UDP application traffic. |
 | `nowhere_morph` | bool | `true` | Enables Morph for Nowhere. The share-link query is `morph=0` or `morph=1` and the setting must match the Portal. |
-| `nowhere_grade` | `NowhereGrade` | `"full"` | Selects the Morph grade through the `grade` query. Stored only for enabled Core Morph. |
-| `nowhere_cipher` | `NowhereCipher` | `"chacha"` | Selects the Morph cipher through the `cipher` query. Honk stores `aes` when Morph is enabled. |
+| `nowhere_grade` | `NowhereGrade` | `"core"` | The share-link `grade` selects Core or Full Morph. Honk stores `full` when enabled Morph uses that grade. |
+| `nowhere_cipher` | `NowhereCipher` | `"aes"` | The share-link `cipher` selects AES-128-CTR or ChaCha20-IETF. Honk stores `chacha` when enabled Morph uses that cipher. |
 | `hops` | string[] | omitted | Chain hop node names from entry to exit. Other protocols discard the field and warn if the list is nonempty. |
 | `mark` | u32? | `null` | Structured-model outbound `SO_MARK`; not a dae share-link query. |
 | `tags` | string[] | `[]` | Classification metadata; not a dae share-link query. |
@@ -335,7 +335,7 @@ Identity is stable across rename, reload, and subscription refresh when the dial
 | `tuic` | — | Yes | Yes | TUIC v5 over QUIC |
 | `juicity` | — | Yes | Yes | Juicity over QUIC |
 | `anytls` | — | Yes | Yes* | Multiplexed TLS sessions and UoT v2 |
-| `nowhere` | — | Yes | Yes | [NW3](#nowhere-nw3) over TLS/TCP or QUIC/UDP with optional Full or Core Morph (`chacha` or `aes`) |
+| `nowhere` | — | Yes | Yes | [NW3](#nowhere-nw3) over TLS/TCP or QUIC/UDP. Default Morph is Core with AES. Addressed UDP requires Nowhere 3.6.0 or later on the peer. |
 | `direct` | — | Yes | Yes | Reserved built-in bypass outbound; no share-link scheme |
 | `block` | — | No | No | Reserved built-in reject outbound; no share-link scheme |
 | `chain` | — | Yes | Requires an eligible prefix and exit | Dials through two to four nodes in order. See [Proxy chains](#proxy-chains). |
@@ -345,7 +345,7 @@ Identity is stable across rename, reload, and subscription refresh when the dial
 | Protocol | UDP behavior |
 | --- | --- |
 | AnyTLS | Reject payloads above 16 KiB, matching anytls-go 0.0.13's relay buffer. Non-connect UoT v2 carries each datagram's destination and the server's real source address. One stream serves all destinations of a client source; unsolicited replies retain their real source. |
-| Nowhere | One fixed-destination flow per endpoint. TLS uses length-prefixed packets and QUIC uses DATAGRAM frames with fragmentation and reassembly. Both accept zero-length payloads and payloads up to 65,535 bytes. Replies use the flow's original destination as their source. |
+| Nowhere | One shared flow per client source carries multiple destinations. Each datagram carries its destination or reply source. TLS prefixes the body with its length, and QUIC supports fragmentation and reassembly. Empty payloads are valid. The 65,535-byte limit includes the address. |
 | Trojan | One associate stream serves every destination of a client source and returns each reply's real source. A cooperating server can provide EIM/EIF behavior. Destinations share the stream's head-of-line blocking and fail together. |
 | VMess UoT v2 | Addressed datagrams travel over a VMess TCP stream. Loopback tests with a sing-box 1.12.4 inbound cover a single VMess node and a SOCKS5 → VMess chain. |
 
@@ -354,10 +354,10 @@ SOCKS5 UDP ASSOCIATE keeps one control TCP connection and one relay socket per c
 **UDP full-cone.** These UDP-capable proxy protocols share one association across all destinations of a client source and return each reply's real remote peer:
 
 - Hysteria2, TUIC, Shadowsocks (AEAD and 2022), Juicity, and SOCKS5;
-- Trojan, AnyTLS, and VMess with UoT v2 enabled;
+- Nowhere, Trojan, AnyTLS, and VMess with UoT v2 enabled;
 - VLESS XUDP/Mux.Cool, UoT v2, and H2MUX.
 
-Nowhere and VLESS native UDP use fixed destinations. These flows have no shared-source or full-cone behavior. The VLESS rule applies to explicit `native` and to `auto` on UDP/53 and UDP/443 without Vision.
+VLESS native UDP uses one fixed destination. This applies to explicit `native` and to `auto` on UDP/53 and UDP/443 without Vision.
 
 A reply from a previously uncontacted peer is delivered with that peer's source address. This implements the client side of RFC 5780 full-cone. The server must also use one unconnected socket per association and forward replies from any peer. honk cannot override server-side filtering, and `direct` traffic follows the host's NAT. Limits:
 
@@ -366,7 +366,7 @@ A reply from a previously uncontacted peer is delivered with that peer's source 
 - With protocol fallback, neither H2MUX nor an Xray UDP pool owns the path. For non-Vision nodes, `packetEncoding=auto` uses connected native UDP on ports 53 and 443. Its stream names one target, so those ports cannot be full-cone. Vision nodes and other ports use Single XUDP. Set `packetEncoding=xudp` to opt in on the native paths.
 - Single XUDP is not the default because of its measured cost. Against sing-box 1.12.4 on loopback with unpaced 1200-byte datagrams, it delivered about half of native's goodput and used 1.9–3.3 times the client CPU per MB. Its p99.9 latency tail was heavier; median and cold-start latency showed no measurable difference. XUDP also rejects datagrams above 7,526 bytes.
 - A VLESS source whose selected paths differ per port gets one association per selected path, even on one node. An example is an Xray UDP pool with UDP/443 `skip`, where 443 takes the protocol fallback instead of the pool.
-- Trojan, Juicity, AnyTLS and VMess UoT v2 carry all destinations of a source on one reliable stream. A stalled destination therefore delays its siblings, and a failed write ends all of them. Datagram carriers (Hysteria2, TUIC, Shadowsocks, SOCKS5) do not.
+- Nowhere over TLS, Trojan, Juicity, AnyTLS and VMess UoT v2 carry all destinations of a source on one reliable stream. A stalled destination therefore delays its siblings, and a failed write ends all of them. Nowhere over QUIC, Hysteria2, TUIC, Shadowsocks and SOCKS5 carry packets independently.
 - Port-53 flows do not publish client reply framing in the datapath, so an unsolicited reply to a port-53 flow depends on host forwarding.
 - All client sources share one process-wide foreign-reply socket pool, with one socket per peer address and a cap of seven sockets per endpoint of capacity. A new foreign peer above the cap evicts the least recently used socket. The janitor closes a socket unused for one NAT timeout.
 - Replies from a source's 64 most recently closed destinations are dropped instead of delivered as foreign replies. This covers connection closure and dead-node purges. Rebinding removes a destination from the list; the 65th closure removes the oldest entry. Idle expiry and transport errors do not add entries, so those peers can still send foreign replies while the source lives. Bound flows are unaffected.
@@ -656,12 +656,12 @@ Original Clash/Mihomo `proxies` entries materialize `h3` when TUIC `alpn` is mis
 
 ### Nowhere (NW3)
 
-Use the upstream [Share links](https://github.com/NodePassProject/Nowhere/blob/main/docs/configuration.md) format directly in `node {}` or a plain-text/base64 share-link subscription:
+Use the upstream [Share links](https://github.com/NodePassProject/Nowhere/blob/v3.6.1/docs/configuration.md) format directly in `node {}` or a plain-text/base64 share-link subscription:
 
 ```dae
 node {
-    nw_tls: 'nowhere://0123456789abcdef0123456789abcdef@relay.example:2000?net=tcp&morph=1#TLS'
-    nw_quic: 'nowhere://0123456789abcdef0123456789abcdef@relay.example:2000?net=udp&morph=1&grade=core&cipher=aes#QUIC-Core-AES'
+    nw_tls: 'nowhere://0123456789abcdef0123456789abcdef@relay.example:2000#TLS'
+    nw_quic: 'nowhere://0123456789abcdef0123456789abcdef@relay.example:2000?net=udp#QUIC-Core-AES'
 }
 ```
 
@@ -671,16 +671,18 @@ node {
 | Endpoint | Explicit nonzero port; bracket IPv6 hosts. |
 | `net` | `tcp` (default): TLS 1.3 per flow; `udp`: reusable QUIC connection. Both carry TCP and UDP application traffic. |
 | `morph` | `1` (default) or `0`; must match the Portal. TCP includes the authenticated Prelude. |
-| `grade` | `full` (default) or `core` (Nowhere 3.5.0 or later on the Portal). With Morph enabled, both peers must use the same grade. With `morph=0`, either valid value has no effect. Use the literal query name `grade`. |
-| `cipher` | `chacha` (default, ChaCha20-IETF) or `aes` (AES-128-CTR). With Morph enabled, both peers must use the same cipher. AES requires Nowhere 3.4.0 or later on the Portal. With `morph=0`, either valid value has no effect. Use the literal query name `cipher`. |
+| `grade` | `core` (default) or `full`. With Morph enabled, both peers must use the same grade. With `morph=0`, either valid value has no effect. Use the literal query name `grade`. |
+| `cipher` | `aes` (default, AES-128-CTR) or `chacha` (ChaCha20-IETF). With Morph enabled, both peers must use the same cipher. With `morph=0`, either valid value has no effect. Use the literal query name `cipher`. |
 | `sni` | Optional ASCII DNS certificate name; omitted, empty or `none` uses the endpoint host. |
 | `pin` | Optional 64 lowercase hexadecimal SHA-256 fingerprint of the leaf certificate DER. It replaces CA and hostname validation; omitted, empty or `none` keeps both checks. |
 | Repeated queries | First recognized occurrence wins. Unknown queries are ignored. Percent decoding occurs once; `+` stays literal. |
 | Fragment | Percent-decoded node name; an explicit dae tag overrides it. |
 
-TLS 1.3 and negotiated `nw3` ALPN are mandatory. There is no insecure switch or 0-RTT. The `net` query selects the carrier independently of application traffic. UDP flows have a fixed destination and accept empty packets and payloads up to 65535 bytes; QUIC fragments large packets. They do not join honk's shared-source/full-cone associations. Authentication and READY finish before application payload is accepted. Nowhere entries in Clash/sing-box structured feeds are unsupported; use share links.
+Both carriers require TLS 1.3 and negotiated `nw3` ALPN. Authentication and READY precede application traffic. UDP setup opens an outlet, then each packet carries its destination or actual reply source. A domain-form reply is projected only when its name and port match the original domain target. An invalid or unmappable packet is dropped without closing the flow. Clash and sing-box structured feeds require a plain-text or base64 share-link feed for Nowhere entries.
 
-Flat node storage keeps the key, carrier and Morph flag, and includes `nowhere_grade: core` for enabled Core and `nowhere_cipher: aes` for enabled AES. TLS fields retain SNI and pin. The ALPN list is exactly `["nw3"]`. These fields are for flat node storage. Use the share link in dae `node {}`.
+**Upgrading from Nowhere 3.5.x or earlier.** Upgrade the Portal and any NW3 Egress to 3.6.0 or later before using honk's new UDP wire format. For TCP with an older peer, explicitly select the peer's Morph settings. A peer using the old defaults needs `grade=full&cipher=chacha`. UDP peers running 3.6.0 and 3.6.1 use the same wire format. [Upstream UDP Socket Extension](https://github.com/NodePassProject/Nowhere/blob/v3.6.1/docs/udp-socket.md)
+
+Flat node storage keeps the key, carrier and Morph flag. With Morph enabled, only the non-default `nowhere_grade: full` and `nowhere_cipher: chacha` are stored. Missing fields now select Core and AES. For an older peer using the previous defaults, add both legacy fields to any saved flat node that omitted them. TLS fields retain SNI and pin, and ALPN is exactly `["nw3"]`. Use share links in dae `node {}`.
 
 #### Nowhere runtime environment
 

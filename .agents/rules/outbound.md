@@ -16,7 +16,7 @@ The chain suppresses intermediate target milestones. Keep final request ownershi
 
 `proxy/nowhere.rs` owns the runtime client. `proxy/nowhere/` owns the TLS and QUIC carriers, Morph, the wire protocol, datagram framing and reassembly, and idle handling. Both carriers use a private rustls TLS 1.3 policy and negotiate `nw3`. When enabled, Morph wraps the underlying transport below TLS or QUIC. Keep application traffic gated on authentication and READY. Only the reusable QUIC carrier supports warm-up.
 
-Each UDP endpoint uses a fixed-target `PacketTransport` without a shared-source registry slot. A reused QUIC connection still keeps separate flow IDs, control streams, and datagram queues for its endpoints. Keep TLS datagram framing and partial-frame retirement local to the flow. The [Nowhere node reference](../../doc/en/reference/nodes.md#nowhere-nw3) documents carrier and environment settings.
+UDP uses the addressed wire format introduced by Nowhere 3.6.0. A shared-source association serves multiple destinations through one flow. A reused QUIC connection keeps a separate flow ID, control stream, and datagram queue for each association. Keep TLS datagram framing and partial-frame retirement local to the flow, and account for the address in frame lengths and QUIC reassembly budgets. The [Nowhere node reference](../../doc/en/reference/nodes.md#nowhere-nw3) documents carrier and environment settings.
 
 ### gRPC and XHTTP
 

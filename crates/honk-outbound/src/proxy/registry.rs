@@ -264,6 +264,7 @@ impl ProxyRegistry {
         registry.register(
             ProtocolEntry::new(NodeProtocol::Nowhere, nowhere.clone())
                 .with_packet(nowhere.clone())
+                .with_shared(nowhere.clone())
                 .with_warmable(nowhere.clone())
                 .with_probeable(nowhere),
         );

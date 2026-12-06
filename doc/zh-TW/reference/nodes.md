@@ -69,8 +69,8 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `nowhere_key` | string? | `null` | 來自分享連結使用者資訊的 Nowhere 金鑰。Nowhere 必填，長度為 32 個小寫十六進位字元。 |
 | `nowhere_net` | `NowhereCarrier` | `"tcp"` | `net=tcp` 使用 TLS/TCP，`net=udp` 使用 QUIC/UDP。兩者都可承載 TCP 和 UDP 應用流量。 |
 | `nowhere_morph` | bool | `true` | 為 Nowhere 啟用 Morph。分享連結使用 `morph=0` 或 `morph=1`，必須與 Portal 一致。 |
-| `nowhere_grade` | `NowhereGrade` | `"full"` | 由分享連結的 `grade` 指定。啟用 Morph 並選擇 Core 時，honk 儲存 `core`。 |
-| `nowhere_cipher` | `NowhereCipher` | `"chacha"` | 由分享連結的 `cipher` 指定。啟用 Morph 並選擇 AES 時，Honk 儲存 `aes`。 |
+| `nowhere_grade` | `NowhereGrade` | `"core"` | 分享連結的 `grade` 選擇 Core 或 Full Morph。啟用 Morph 並選擇 Full 時，honk 儲存 `full`。 |
+| `nowhere_cipher` | `NowhereCipher` | `"aes"` | 分享連結的 `cipher` 選擇 AES-128-CTR 或 ChaCha20-IETF。啟用 Morph 並選擇 ChaCha20 時，honk 儲存 `chacha`。 |
 | `hops` | string[] | 省略 | 鏈式節點從入口到出口的各跳節點名稱。其他協定帶有非空清單時，honk 會移除該清單並發出警告。 |
 | `mark` | u32? | `null` | 結構化模型中的出站 `SO_MARK`；不是 dae 分享連結查詢參數。 |
 | `tags` | string[] | `[]` | 分類後設資料；不是 dae 分享連結查詢參數。 |
@@ -335,7 +335,7 @@ Auto、native、XUDP、Mux.Cool 與關閉 UDP 的節點 ID 不變。直接選擇
 | `tuic` | — | 是 | 是 | QUIC 上的 TUIC v5 |
 | `juicity` | — | 是 | 是 | QUIC 上的 Juicity |
 | `anytls` | — | 是 | 是* | 多路複用 TLS session 與 UoT v2 |
-| `nowhere` | — | 是 | 是 | [NW3](#nowherenw3) 經由 TLS/TCP 或 QUIC/UDP，可啟用 Full 或 Core Morph（`chacha` 或 `aes`） |
+| `nowhere` | — | 是 | 是 | [NW3](#nowherenw3) 經由 TLS/TCP 或 QUIC/UDP 承載流量。Morph 預設使用 Core 和 AES。逐封包定址 UDP 要求對端使用 Nowhere 3.6.0 或更新版本。 |
 | `direct` | — | 是 | 是 | 保留的內建直連出站；沒有分享連結協定方案 |
 | `block` | — | 否 | 否 | 保留的內建拒絕出站；沒有分享連結協定方案 |
 | `chain` | — | 是 | 需要符合條件的前序跳點與出口 | 依序經過兩至四個節點撥號。見[鏈式節點](#鏈式節點)。 |
@@ -345,7 +345,7 @@ Auto、native、XUDP、Mux.Cool 與關閉 UDP 的節點 ID 不變。直接選擇
 | 協定 | UDP 行為 |
 | --- | --- |
 | AnyTLS | 拒絕超過 16 KiB 的酬載，與 anytls-go 0.0.13 的中繼緩衝區一致。非連線模式 UoT v2 逐封包攜帶目的地和伺服器端的真實源位址。一條流服務一個用戶端源的全部目的地；未經請求的回覆也保留真實源位址。 |
-| Nowhere | 每個端點使用一條固定目的地的流。TLS 使用帶長度前綴的封包，QUIC 使用 DATAGRAM 訊框並支援分片與重組。兩種載體均支援空封包及最多 65,535 位元組的酬載，回覆以該流的原目的地為來源位址。 |
+| Nowhere | 每個用戶端來源可以透過同一條流存取多個目的地。每個封包攜帶目的地或回覆來源位址。TLS 在封包主體前加上長度，QUIC 支援分片與重組。允許空酬載，65,535 位元組的上限包含位址。 |
 | Trojan | 每個用戶端源使用一條 associate 流承載全部目的地，傳回每個回覆的真實源位址。配合伺服器端可獲得 EIM/EIF 行為。各目的地共享隊頭阻塞，且流故障會影響全部目的地。 |
 | VMess UoT v2 | 帶有目的位址的資料報透過 VMess TCP 串流傳送。與 sing-box 1.12.4 入站的迴路測試涵蓋單跳 VMess 和 SOCKS5 → VMess 鏈。 |
 
@@ -354,10 +354,10 @@ SOCKS5 UDP ASSOCIATE 為每個用戶端源保持一條控制 TCP 連線和一個
 以下支援 UDP 的代理協定實作 UDP 全錐形：一個用戶端源的全部目的地共用一個 association，每個回覆都帶上真實的遠端位址。
 
 - Hysteria2、TUIC、Juicity、SOCKS5，以及 AEAD 與 2022 兩種 Shadowsocks；
-- Trojan、AnyTLS，以及啟用 UoT v2 的 VMess；
+- Nowhere、Trojan、AnyTLS 和啟用 UoT v2 的 VMess；
 - VLESS XUDP/Mux.Cool、UoT v2、H2MUX。
 
-Nowhere 一律使用固定目的地，且不參與上述全錐形關聯。VLESS 原生 UDP 也只指定一個目標。這包括明確 `native`，以及未啟用 Vision 時 UDP/53 和 UDP/443 上的 `auto`。
+VLESS 原生 UDP 使用一個固定目的地。此規則適用於明確設定 `native`，以及未啟用 Vision 時 UDP/53 和 UDP/443 上的 `auto`。
 
 來自此前未聯絡過的對端的回覆，會保留該對端的源位址。這實作了 RFC 5780 全錐形的用戶端部分。伺服器端還須為每個 association 使用一個未連線 socket，並轉發任意對端的回覆。honk 無法繞過伺服器端過濾；`direct` 流量遵循主機自身的 NAT。限制如下：
 
@@ -366,7 +366,7 @@ Nowhere 一律使用固定目的地，且不參與上述全錐形關聯。VLESS 
 - 協定回退路徑不由 H2MUX 或 Xray UDP 池承載。未啟用 Vision 的節點裡，`packetEncoding=auto` 在 53 和 443 埠使用已連線的原生 UDP。這類流只指定一個目標，所以這兩個埠無法實作全錐形。Vision 節點和其他埠使用 Single XUDP。設定 `packetEncoding=xudp`，可以在原本走原生路徑的地方明確啟用 Single XUDP。
 - Single XUDP 未設為預設值，原因是測得的效能成本。在 loopback 環境中對 sing-box 1.12.4 使用不限速的 1200 位元組封包時，吞吐約為原生路徑的一半。每 MB 用戶端 CPU 消耗是原生路徑的 1.9–3.3 倍，p99.9 尾延遲也更高。中位數與冷啟動延遲沒有可測量差異。XUDP 還會拒絕超過 7,526 位元組的封包。
 - 當 VLESS 源在不同埠上選了不同路徑時，即使在同一節點上，也會依所選路徑各有一條 association。例如 Xray UDP 池加上 UDP/443 的 `skip`，443 就走協定回退，而不是池。
-- Trojan、Juicity、AnyTLS 與 VMess UoT v2 把一個源的全部目的地放在一條可靠流上。某個目的地停滯會拖慢同流的其他目的地，寫失敗會終止所有目的地。封包 carrier 沒有這個問題，例如 Hysteria2、TUIC、Shadowsocks 和 SOCKS5。
+- 透過 TLS 承載的 Nowhere、Trojan、Juicity、AnyTLS 與 VMess UoT v2 把一個源的全部目的地放在一條可靠流上。某個目的地停滯會拖慢同流的其他目的地，寫失敗會終止所有目的地。透過 QUIC 承載的 Nowhere、Hysteria2、TUIC、Shadowsocks 和 SOCKS5 各自傳送每個資料報。
 - 53 埠的流不會在資料路徑裡釋出用戶端回覆的 framing，因此針對 53 埠流的主動回覆要靠主機轉發。
 - 所有用戶端源共用一個行程級的外來回覆 socket 池，每個對端位址一個 socket。上限依 endpoint 容量算，每個 endpoint 對應七個 socket。達到上限後，新的外來對端會淘汰最久未使用的 socket。清理任務會關閉超過一個 NAT 逾時時間未使用的 socket。
 - 一個源最近關閉的 64 個目的地，其回覆會被丟棄，honk 不會把它們當作外來回覆投遞。連線關閉和不可用節點清理都算在內。重新繫結會把目的地移出清單；第 65 次關閉會移除最早的記錄。空閒逾時和傳輸錯誤不加入記錄，因此只要源仍存在，這些對端仍可傳送外來回覆。仍繫結的流不受影響。
@@ -642,12 +642,12 @@ node {
 
 ### Nowhere（NW3）
 
-在 `node {}` 或純文字、base64 分享連結訂閱中直接使用上游 [Share links](https://github.com/NodePassProject/Nowhere/blob/main/docs/configuration.md) 格式：
+在 `node {}` 或純文字、base64 分享連結訂閱中直接使用上游 [Share links](https://github.com/NodePassProject/Nowhere/blob/v3.6.1/docs/configuration.md) 格式：
 
 ```dae
 node {
-    nw_tls: 'nowhere://0123456789abcdef0123456789abcdef@relay.example:2000?net=tcp&morph=1#TLS'
-    nw_quic: 'nowhere://0123456789abcdef0123456789abcdef@relay.example:2000?net=udp&morph=1&grade=core&cipher=aes#QUIC-Core-AES'
+    nw_tls: 'nowhere://0123456789abcdef0123456789abcdef@relay.example:2000#TLS'
+    nw_quic: 'nowhere://0123456789abcdef0123456789abcdef@relay.example:2000?net=udp#QUIC-Core-AES'
 }
 ```
 
@@ -657,16 +657,18 @@ node {
 | 端點 | 必須明確指定非零連接埠；IPv6 主機使用方括號。 |
 | `net` | 預設 `tcp`，每個流使用獨立 TLS 1.3 連線；`udp` 使用可重用 QUIC 連線。兩者均可承載 TCP 和 UDP 應用流量。 |
 | `morph` | 預設 `1`，也可設為 `0`，必須與 Portal 一致。TCP 包含驗證 Prelude。 |
-| `grade` | 預設 `full`，也可設為 `core`，後者要求 Portal 使用 Nowhere 3.5.0 或更新版本。啟用 Morph 時兩端必須使用相同等級。設為 `morph=0` 時，兩個有效值都不影響連線。參數名稱 `grade` 使用原文拼寫。 |
-| `cipher` | `chacha`（預設，ChaCha20-IETF）或 `aes`（AES-128-CTR）。啟用 Morph 時兩端必須一致，AES 要求 Portal 使用 Nowhere 3.4.0 或更新版本。設為 `morph=0` 時，兩個有效值都不影響連線。 參數名稱 `cipher` 使用原文拼寫。 |
+| `grade` | `core`（預設）或 `full`。啟用 Morph 時，兩端必須使用相同等級。設為 `morph=0` 時，兩種有效值都不影響連線。參數名稱 `grade` 使用原文拼寫。 |
+| `cipher` | `aes`（預設，AES-128-CTR）或 `chacha`（ChaCha20-IETF）。啟用 Morph 時，兩端必須使用相同演算法。設為 `morph=0` 時，兩種有效值都不影響連線。參數名稱 `cipher` 使用原文拼寫。 |
 | `sni` | 可選的 ASCII DNS 憑證名稱；省略、空值或 `none` 使用端點主機。 |
 | `pin` | 可選的憑證葉 DER 的 SHA-256 指紋，必須是 64 個小寫十六進位字元。它取代 CA 和主機名驗證；省略、空值或 `none` 保留兩項驗證。 |
 | 重複參數 | 首個已識別參數生效，未知參數忽略。百分號只解碼一次，`+` 保持字面值。 |
 | 片段 | 百分號解碼後的節點名，明確 dae 標籤優先。 |
 
-必須使用 TLS 1.3 並協商 `nw3` ALPN，不提供略過驗證或 0-RTT。`net` 選擇載體，與應用流量類型獨立。UDP 流固定目標，接受空封包和最多 65535 位元組的負載，QUIC 會對大封包分片；它們不加入 honk 的共用來源、全錐形關聯。應用負載在驗證和 READY 完成後傳送。Clash、sing-box 結構化訂閱不支援 Nowhere 項目，請使用分享連結。
+兩種載體都要求 TLS 1.3 和 `nw3` ALPN，應用程式流量在驗證和 READY 後傳送。UDP 建立出口後，每個封包攜帶目的地或實際回覆來源位址。只有與原始網域名稱目的地的名稱及連接埠相符的網域回覆才會映射至原目的地。位址無效或無法映射時只捨棄該封包。Clash 和 sing-box 的 Nowhere 節點須使用純文字或 base64 分享連結訂閱。
 
-扁平節點儲存保留金鑰、載體和 Morph 開關。啟用 Morph 時，選擇 Core 會另外儲存 `nowhere_grade: core`，選擇 AES 會另外儲存 `nowhere_cipher: aes`。TLS 欄位保留 SNI 和指紋，ALPN 固定為 `["nw3"]`。dae 的 `node {}` 使用分享連結。
+**從 Nowhere 3.5.x 或更早版本升級。** Portal 和路徑上的 NW3 Egress 都要升級至 3.6.0 或更新版本，才能使用新版 UDP 格式。若 TCP 仍連線至舊版對端，請明確指定相同的 Morph 參數。對端使用舊預設值時，填寫 `grade=full&cipher=chacha`。3.6.0 和 3.6.1 使用相同的 UDP 線路格式。[上游 UDP Socket Extension](https://github.com/NodePassProject/Nowhere/blob/v3.6.1/docs/udp-socket.md)
+
+扁平節點儲存保留金鑰、載體和 Morph 開關。啟用 Morph 時僅另外儲存非預設的 `nowhere_grade: full` 和 `nowhere_cipher: chacha`，省略時使用 Core 和 AES。若舊版對端仍使用原預設值，請在省略欄位的舊扁平節點中補寫上述兩項。TLS 欄位保留 SNI 和指紋，ALPN 固定為 `["nw3"]`。dae 的 `node {}` 使用分享連結。
 
 #### Nowhere 執行環境
 

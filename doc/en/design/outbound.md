@@ -176,7 +176,7 @@ is not interchangeable with missing UDP support.
 | `anytls` | AnyTLS logical stream | UoT v2 logical stream |
 | `tuic` | TUIC v5 QUIC stream | QUIC datagrams or uni-stream fallback |
 | `juicity` | Juicity QUIC stream | One length-framed QUIC bi stream per client source, carrying every destination |
-| `nowhere` | Per-flow TLS stream or a bidirectional stream on a reusable QUIC connection | Fixed-destination UDP over TLS length frames or QUIC DATAGRAM with fragmentation |
+| `nowhere` | Per-flow TLS stream or a bidirectional stream on a reusable QUIC connection | Addressed UDP over TLS length frames or fragmented QUIC DATAGRAM |
 | `chain` | Hop by hop over its hops' handlers. See [Proxy chains](#proxy-chains). | `dial_udp_over` for eligible Trojan, VMess UoT v2 and native VLESS exits. Configured chains with Trojan or VMess UoT v2 exits also support `prepare_shared_source_over`. |
 
 Shadowsocks (legacy AEAD and 2022) serves every destination of a client source
@@ -1100,7 +1100,7 @@ window never shrinks. Overrides:
 
 ## Nowhere NW3
 
-`NowhereHandler` registers TCP, packet, warm-up, and probe capabilities. The
+`NowhereHandler` registers TCP, packet, shared-source, warm-up, and probe capabilities. The
 node runtime retains the client and its TLS policy. With `net=tcp`, each flow
 dials a marked TCP socket, opens a TLS stream, and authenticates using the TLS
 exporter. With `net=udp`, the client reuses a Quinn connection over a marked
@@ -1108,9 +1108,9 @@ UDP socket. The first flow authenticates the connection using the TLS exporter.
 Only the QUIC carrier supports warm-up. With Morph enabled, the TCP prelude
 and masking sit below TLS, and UDP masking sits below QUIC.
 
-Full Morph is the default and masks the entire TLS stream or QUIC datagram. Core Morph masks each TLS record header and leaves the payload of eligible TLS 1.3 ciphertext records intact. In QUIC it masks the full datagram when the first byte has its high bit set or the length is at most 41 bytes. Other datagrams have only their first 25 and last 16 bytes masked.
+Full Morph masks the entire TLS stream or QUIC datagram. Core Morph is the default. It masks each TLS record header and leaves the payload of eligible TLS 1.3 ciphertext records intact. In QUIC it masks the full datagram when the first byte has its high bit set or the length is at most 41 bytes. Other datagrams have only their first 25 and last 16 bytes masked.
 
-Both grades support ChaCha20-IETF by default and AES-128-CTR with `cipher=aes`. With Morph enabled, the client and Portal must agree on both grade and cipher. TLS and QUIC provide authentication and integrity.
+Both grades default to AES-128-CTR and accept ChaCha20-IETF with `cipher=chacha`. With Morph enabled, the client and Portal must agree on both grade and cipher. TLS and QUIC provide authentication and integrity.
 
 Both carriers require TLS 1.3 and ALPN `nw3`. The rustls policy uses native
 Linux roots and verifies the server identity unless a leaf certificate pin is
@@ -1118,13 +1118,14 @@ configured. The pin replaces chain and name checks while preserving TLS
 handshake signature verification. Resumption is scoped to the client and
 early data is disabled.
 
-Each flow declares its target and waits for READY before sending application
-payload. Over QUIC, a bidirectional stream carries TCP payloads or holds the
-UDP flow open. UDP data goes through QUIC DATAGRAM, with fragmentation and
-bounded reassembly keyed by flow and packet IDs. The TLS carrier uses a
-two-byte length prefix for each UDP packet. Each flow's `PacketTransport`
-exposes a fixed target and projects replies to that target. Sharing the QUIC
-connection leaves each UDP flow and its destination separate.
+TCP setup names its target. UDP setup sends only the UDP kind byte and READY
+confirms that the remote outlet is available. One shared UDP flow serves
+multiple destinations for a client source. Its datagrams carry the destination
+on upload and the reply source on download. TLS uses a two-byte length prefix
+for the addressed body. QUIC uses one control stream per UDP flow and DATAGRAM
+frames with bounded reassembly by flow and packet IDs. The frame length, QUIC
+reassembly budget and fragment total length include the address. An incomplete
+TLS frame ends the flow. Invalid addressed packets are dropped individually.
 
 See the [Nowhere node reference](../reference/nodes.md#nowhere-nw3) for share-link fields and runtime environment variables.
 

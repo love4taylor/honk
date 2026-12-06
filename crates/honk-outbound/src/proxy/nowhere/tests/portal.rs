@@ -75,21 +75,16 @@ async fn start_with_morph_options(
 }
 
 #[tokio::test]
-#[ignore = "requires Nowhere 3.3.0 or newer executable in HONK_NOWHERE_BIN"]
+#[ignore = "requires official Nowhere 3.6.1 executable in HONK_NOWHERE_BIN"]
 async fn official_portal_tls_quic_morph_tcp_udp_matrix() {
-    portal_matrix(&[(false, ""), (true, "")]).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Nowhere 3.4.0 or newer executable in HONK_NOWHERE_BIN"]
-async fn official_portal_aes_tls_quic_morph_tcp_udp_matrix() {
-    portal_matrix(&[(true, "&cipher=aes")]).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Nowhere 3.5.0 or newer executable in HONK_NOWHERE_BIN"]
-async fn official_portal_core_tls_quic_morph_tcp_udp_matrix() {
-    portal_matrix(&[(true, "&grade=core"), (true, "&grade=core&cipher=aes")]).await;
+    portal_matrix(&[
+        (false, ""),
+        (true, ""),
+        (true, "&grade=full"),
+        (true, "&cipher=chacha"),
+        (true, "&grade=full&cipher=chacha"),
+    ])
+    .await;
 }
 
 async fn portal_matrix(modes: &[(bool, &str)]) {
@@ -111,20 +106,21 @@ async fn portal_matrix(modes: &[(bool, &str)]) {
             let registry = crate::proxy::ProxyRegistry::default_resolver().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let target = listener.local_addr().unwrap();
-            let mismatch = match (carrier, morph_query) {
-                (_, "&cipher=aes") => Some(""),
-                ("tcp", query) => query.strip_prefix("&grade=core"),
-                _ => None,
-            };
-            if let Some(mismatch) = mismatch {
-                let wrong = Node::from_share_link(&format!("{link}{mismatch}")).unwrap();
-                let result = NowhereHandler
-                    .dial(&wrong, target, None, Duration::from_secs(1))
-                    .await;
-                assert!(
-                    result.is_err(),
-                    "accepted mismatched Morph options net={carrier}: {morph_query} vs {mismatch}"
-                );
+            if morph && morph_query.is_empty() {
+                for mismatch in ["&cipher=chacha", "&grade=full"] {
+                    // QUIC Core and Full agree on Initial packets.
+                    if carrier == "udp" && mismatch == "&grade=full" {
+                        continue;
+                    }
+                    let wrong = Node::from_share_link(&format!("{link}{mismatch}")).unwrap();
+                    let result = NowhereHandler
+                        .dial(&wrong, target, None, Duration::from_secs(1))
+                        .await;
+                    assert!(
+                        result.is_err(),
+                        "accepted mismatched Morph {mismatch} on {carrier}"
+                    );
+                }
             }
             let echo = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -160,11 +156,14 @@ async fn portal_matrix(modes: &[(bool, &str)]) {
             echo.await.unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let target = socket.local_addr().unwrap();
+            let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let second_target = other.local_addr().unwrap();
             let (ready, mut ready_ack) = tokio::sync::oneshot::channel();
             let echo = tokio::spawn(async move {
                 let mut buf = vec![0; 65535];
                 let mut ready = Some(ready);
                 let mut echoed = 0;
+                let mut first_source = None;
                 while echoed < 5 {
                     let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
                     if &buf[..len] == UDP_READY_PROBE {
@@ -173,21 +172,39 @@ async fn portal_matrix(modes: &[(bool, &str)]) {
                         }
                         continue;
                     }
+                    assert_eq!(*first_source.get_or_insert(peer), peer);
                     socket.send_to(&buf[..len], peer).await.unwrap();
                     echoed += 1;
                 }
+                first_source.unwrap()
             });
+            let runtime = generation.get(&node.id).unwrap();
+            assert!(registry.has_shared_source_for(&runtime));
             let transport = registry
-                .dial_udp_transport_runtime(
-                    Arc::clone(&generation),
-                    node.id,
+                .prepare_shared_source(
+                    runtime,
                     target,
                     None,
                     Duration::from_secs(4),
+                    carrier == "udp",
                 )
                 .await
-                .unwrap_or_else(|error| panic!("UDP net={carrier} morph={morph}: {error:#}"));
-            assert!(!transport.allows_full_cone_replies());
+                .unwrap_or_else(|error| panic!("UDP net={carrier} morph={morph}: {error:#}"))
+                .commit()
+                .await
+                .unwrap();
+            assert!(transport.allows_full_cone_replies());
+            let error = transport
+                .send_to_checked(second_target, None, b"stale route", None, &|| false)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .get_ref()
+                    .unwrap()
+                    .downcast_ref::<crate::proxy::PacketRejection>(),
+                Some(&crate::proxy::PacketRejection::Cancelled)
+            );
             if carrier == "udp" {
                 // Portal can publish READY before its DATAGRAM route is active.
                 tokio::time::timeout(Duration::from_secs(4), async {
@@ -218,18 +235,40 @@ async fn portal_matrix(modes: &[(bool, &str)]) {
                 assert_eq!(peer, target);
                 assert_eq!(&buf[..len], &payload);
             }
+            let first_source = echo.await.unwrap();
+            let admitted = std::sync::atomic::AtomicBool::new(false);
+            transport
+                .send_to_checked(second_target, None, b"second", Some(&admitted), &|| true)
+                .await
+                .unwrap();
+            assert!(admitted.load(std::sync::atomic::Ordering::Acquire));
+            let mut buf = [0; 16];
+            let (len, from) =
+                tokio::time::timeout(Duration::from_secs(4), other.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(&buf[..len], b"second");
+            assert_eq!(from, first_source);
+            other.send_to(b"from second", from).await.unwrap();
+            let (len, source) =
+                tokio::time::timeout(Duration::from_secs(4), transport.recv_packet(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(source, second_target);
+            assert_eq!(&buf[..len], b"from second");
             drop(transport);
-            echo.await.unwrap();
             generation.shutdown().await;
             eprintln!(
-                "official Portal passed: net={carrier} morph={morph}{morph_query}, TCP half-close and UDP 0/1/1200/5000/60000 bytes"
+                "official Portal passed: net={carrier} morph={morph}{morph_query}, TCP half-close and shared UDP with two targets and 0/1/1200/5000/60000-byte payloads"
             );
         }
     }
 }
 
 #[tokio::test]
-#[ignore = "requires official Nowhere 3.3.0 executable in HONK_NOWHERE_BIN"]
+#[ignore = "requires official Nowhere 3.6.1 executable in HONK_NOWHERE_BIN"]
 async fn official_portal_rejects_wrong_key_pin_morph_and_untrusted_ca() {
     let binary = std::env::var("HONK_NOWHERE_BIN").expect("HONK_NOWHERE_BIN is required");
     for morph in [false, true] {

@@ -44,11 +44,11 @@ async fn first_request(peer: &Connection) -> (quinn::SendStream, quinn::RecvStre
 
 async fn first_request_with(
     peer: &Connection,
-    request: &[u8; 8],
+    request: &[u8],
 ) -> (quinn::SendStream, quinn::RecvStream) {
     let (send, mut recv) = bounded(peer.accept_bi()).await.unwrap();
     assert_eq!(u64::from(recv.id()), 0);
-    let mut bytes = [0; 24];
+    let mut bytes = vec![0; 16 + request.len()];
     bounded(recv.read_exact(&mut bytes)).await.unwrap();
     let mut exporter = [0; 32];
     peer.export_keying_material(&mut exporter, wire::EXPORTER.as_bytes(), b"")
@@ -246,17 +246,18 @@ async fn udp_registers_before_setup_and_activates_only_after_ready() {
             .unwrap();
         let peer = accepting.await.unwrap();
         let target = "127.0.0.1:443".parse().unwrap();
-        let mut request = REQUEST;
-        request[0] = 1;
         let task = tokio::spawn({
             let client = Arc::clone(&client);
             async move {
                 client
-                    .quic_udp(&request, target, Instant::now() + Duration::from_secs(2))
+                    .quic_udp(
+                        wire::UdpTarget::new(target, None).unwrap(),
+                        Instant::now() + Duration::from_secs(2),
+                    )
                     .await
             }
         });
-        let (mut send, recv) = first_request_with(&peer, &request).await;
+        let (mut send, recv) = first_request_with(&peer, wire::UDP_REQUEST).await;
         let flow = state.flows.lock().get(&1).unwrap().upgrade().unwrap();
         assert!(!flow.ready.load(Ordering::Acquire));
         flow.receive(
@@ -278,11 +279,25 @@ async fn udp_registers_before_setup_and_activates_only_after_ready() {
             send.write_all(&[0]).await.unwrap();
             let transport = bounded(task).await.unwrap().unwrap();
             assert!(flow.ready.load(Ordering::Acquire));
-            peer.send_datagram(bytes::Bytes::from_static(&[0, 0, 0, 1, 7, 8, 9]))
-                .unwrap();
+            for body in [
+                &[5, 7, 8][..],
+                &[1, 127, 0, 0, 2, 0, 0, 7][..],
+                &[1, 127, 0, 0, 2, 1, 187, 1, 2, 3, 4][..],
+            ] {
+                let mut frame = vec![0, 0, 0, 1];
+                frame.extend_from_slice(body);
+                peer.send_datagram(frame.into()).unwrap();
+            }
+            peer.send_datagram(bytes::Bytes::from_static(&[
+                0, 0, 0, 1, 1, 127, 0, 0, 2, 1, 187, 7, 8, 9,
+            ]))
+            .unwrap();
             let mut payload = [0; 3];
             let (len, source) = bounded(transport.recv_packet(&mut payload)).await.unwrap();
-            assert_eq!((len, source, payload), (3, target, [7, 8, 9]));
+            assert_eq!(
+                (len, source, payload),
+                (3, "127.0.0.2:443".parse().unwrap(), [7, 8, 9])
+            );
             drop(transport);
         }
         assert_eq!(
@@ -432,21 +447,16 @@ async fn ready_udp_drop_sends_close_once_without_reflecting_peer_close() {
         let task = tokio::spawn({
             let client = Arc::clone(&client);
             async move {
-                let mut request = REQUEST;
-                request[0] = 1;
                 client
                     .quic_udp(
-                        &request,
-                        "127.0.0.1:443".parse().unwrap(),
+                        wire::UdpTarget::new("127.0.0.1:443".parse().unwrap(), None).unwrap(),
                         Instant::now() + Duration::from_secs(2),
                     )
                     .await
             }
         });
         let (endpoint, peer) = bounded(accepting).await.unwrap();
-        let mut request = REQUEST;
-        request[0] = 1;
-        let (mut send, recv) = first_request_with(&peer, &request).await;
+        let (mut send, recv) = first_request_with(&peer, wire::UDP_REQUEST).await;
         send.write_all(&[0]).await.unwrap();
         let udp = bounded(task).await.unwrap().unwrap();
         let close = bytes::Bytes::copy_from_slice(&(0x8000_0000 | udp.id).to_be_bytes());

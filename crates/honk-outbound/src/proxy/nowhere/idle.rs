@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::proxy::{PacketRejection, PacketTransport, QuicSendToken};
+use crate::proxy::{MultiTargetTransport, PacketRejection, PacketTransport, QuicSendToken};
 
 #[derive(Clone)]
 pub(super) enum Transport {
@@ -28,10 +28,15 @@ impl Transport {
             Self::Test(inner) => inner.clone(),
         }
     }
-    async fn send(&self, data: &[u8]) -> io::Result<()> {
+    async fn send(
+        &self,
+        destination: Option<(SocketAddr, Option<&str>)>,
+        data: &[u8],
+        admitted: Option<&AtomicBool>,
+    ) -> io::Result<()> {
         match self {
-            Self::Tls(inner) => inner.write_packet(data).await,
-            Self::Quic(inner) => inner.send_payload(data).await,
+            Self::Tls(inner) => inner.write_packet(destination, data, admitted).await,
+            Self::Quic(inner) => inner.send_payload(destination, data, admitted).await,
             #[cfg(test)]
             Self::Test(inner) => inner.send_packet(data).await,
         }
@@ -255,17 +260,95 @@ impl PacketTransport for Udp {
             .upgrade()
             .is_some_and(|inner| inner.quic_path_stalled())
     }
+    fn allows_full_cone_replies(&self) -> bool {
+        true
+    }
+
     async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        let transport = self.transport()?;
-        self.operation(transport.send(data), false).await
+        self.send(None, data, None).await
     }
-    async fn send_packet_confirmed(&self, data: &[u8]) -> io::Result<()> {
-        let transport = self.transport()?;
-        self.operation(transport.send(data), false).await
+
+    async fn send_packet_checked(
+        &self,
+        data: &[u8],
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> io::Result<()> {
+        self.send_checked(None, data, None, current).await
     }
+
     async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let transport = self.transport()?;
         self.operation(transport.recv(buf), true).await
+    }
+}
+
+impl Udp {
+    async fn send(
+        &self,
+        destination: Option<(SocketAddr, Option<&str>)>,
+        data: &[u8],
+        admitted: Option<&AtomicBool>,
+    ) -> io::Result<()> {
+        let transport = self.transport()?;
+        self.operation(transport.send(destination, data, admitted), false)
+            .await
+    }
+
+    async fn send_checked(
+        &self,
+        destination: Option<(SocketAddr, Option<&str>)>,
+        data: &[u8],
+        admitted: Option<&AtomicBool>,
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> io::Result<()> {
+        let local = AtomicBool::new(false);
+        let admitted = admitted.unwrap_or(&local);
+        crate::proxy::packet::send_with_admission_check(
+            self.send(destination, data, Some(admitted)),
+            admitted,
+            current,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl MultiTargetTransport for Udp {
+    async fn send_to(
+        &self,
+        target: SocketAddr,
+        domain: Option<&str>,
+        data: &[u8],
+        _confirmed: bool,
+        admitted: Option<&AtomicBool>,
+    ) -> io::Result<()> {
+        self.send(Some((target, domain)), data, admitted).await
+    }
+
+    async fn send_to_checked(
+        &self,
+        target: SocketAddr,
+        domain: Option<&str>,
+        data: &[u8],
+        admitted: Option<&AtomicBool>,
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> io::Result<()> {
+        self.send_checked(Some((target, domain)), data, admitted, current)
+            .await
+    }
+
+    fn carrier_addr(&self) -> Option<SocketAddr> {
+        match self.transport().ok()? {
+            Transport::Quic(inner) => Some(inner.carrier_addr()),
+            _ => None,
+        }
+    }
+
+    fn frame_stream_torn(&self) -> bool {
+        match self.transport() {
+            Ok(Transport::Tls(inner)) => inner.frame_stream_torn(),
+            _ => false,
+        }
     }
 }
 

@@ -165,7 +165,7 @@ capability 拒絕，呼叫方可以繼續回退到設定中的冷候選。顯式
 | `anytls` | AnyTLS 邏輯 stream | UoT v2 邏輯 stream |
 | `tuic` | TUIC v5 QUIC stream | QUIC datagram 或 uni-stream fallback |
 | `juicity` | Juicity QUIC stream | 每個用戶端來源一條長度分幀 QUIC bi stream，承載所有目的地 |
-| `nowhere` | 每條流獨立使用 TLS stream，或在可重複使用的 QUIC 連線上開啟雙向 stream | 固定目的地，TLS 使用長度分幀，QUIC 使用支援分片的 DATAGRAM |
+| `nowhere` | 每條流獨立使用 TLS stream，或在可重複使用的 QUIC 連線上開啟雙向 stream | 逐封包定址 UDP，TLS 使用長度分幀，QUIC 使用支援分片的 DATAGRAM |
 | `chain` | 透過各跳的處理程式依序撥號。見[鏈式節點](#鏈式節點)。 | 符合條件的 Trojan、VMess UoT v2 與原生 UDP VLESS 出口使用 `dial_udp_over`。設定鏈的 Trojan 或 VMess UoT v2 出口也支援 `prepare_shared_source_over`。 |
 
 Shadowsocks 的傳統 AEAD 和 2022 版本用一個 `MultiTargetTransport` 承載同一用戶端
@@ -868,15 +868,15 @@ quinn 的 1.25 MiB 視窗會讓 stream 在 100 ms RTT 下大約受限於 12.5 MB
 
 ## Nowhere NW3
 
-`NowhereHandler` 註冊 TCP、封包、預熱和探測能力。節點執行階段持有用戶端與其 TLS 策略。`net=tcp` 為每條流撥接一個帶 mark 的 TCP socket，建立 TLS stream 後使用 TLS exporter 驗證。`net=udp` 在帶 mark 的 UDP socket 上重複使用 Quinn 連線，第一條流使用 TLS exporter 驗證連線。只有 QUIC 載體支援預熱。啟用 Morph 時，TCP Prelude 和遮罩位於 TLS 下層，UDP 遮罩位於 QUIC 下層。
+`NowhereHandler` 註冊 TCP、封包、共用來源、預熱和探測能力。節點執行階段持有用戶端與其 TLS 策略。`net=tcp` 為每條流撥接一個帶 mark 的 TCP socket，建立 TLS stream 後使用 TLS exporter 驗證。`net=udp` 在帶 mark 的 UDP socket 上重複使用 Quinn 連線，第一條流使用 TLS exporter 驗證連線。只有 QUIC 載體支援預熱。啟用 Morph 時，TCP Prelude 和遮罩位於 TLS 下層，UDP 遮罩位於 QUIC 下層。
 
-預設的 Full Morph 遮罩涵蓋整個 TLS 位元組串流或 QUIC 資料報。Core Morph 遮罩涵蓋每個 TLS 記錄標頭，符合條件的 TLS 1.3 密文記錄酬載直接傳遞。若 QUIC 資料報的首位元組最高位元為 1，或長度在 41 位元組以內，遮罩涵蓋整個資料報，其餘情形只遮罩開頭 25 和結尾 16 位元組。
+Full Morph 遮罩涵蓋整個 TLS 位元組串流或 QUIC 資料報。預設的 Core Morph 遮罩涵蓋每個 TLS 記錄標頭，符合條件的 TLS 1.3 密文記錄酬載直接傳遞。若 QUIC 資料報的首位元組最高位元為 1，或長度在 41 位元組以內，遮罩涵蓋整個資料報，其餘情形只遮罩開頭 25 和結尾 16 位元組。
 
-兩種等級預設使用 ChaCha20-IETF，也可透過 `cipher=aes` 選擇 AES-128-CTR。啟用 Morph 時，用戶端和 Portal 的等級與演算法都必須一致。驗證與完整性檢查由 TLS 和 QUIC 提供。
+兩種等級預設使用 AES-128-CTR，也可透過 `cipher=chacha` 選擇 ChaCha20-IETF。啟用 Morph 時，用戶端和 Portal 的等級與演算法都必須一致。驗證與完整性檢查由 TLS 和 QUIC 提供。
 
 兩種載體都要求 TLS 1.3 和 ALPN `nw3`。rustls 策略使用 Linux 系統根憑證並驗證伺服器身分。設定葉憑證 pin 後，pin 取代憑證鏈與名稱驗證，TLS 交握簽章仍須驗證。工作階段依用戶端恢復，並停用 early data。
 
-每條流指定目的地，並在收到 READY 後傳送應用酬載。QUIC 雙向 stream 承載 TCP 酬載，或維持 UDP 流的生命週期。UDP 資料使用 QUIC DATAGRAM，依流與封包 ID 分片並進行有上限的重組。TLS 載體為每個 UDP 封包使用兩位元組長度前綴。每條流的 `PacketTransport` 固定目的地，並將回覆的來源位址對應至該目的地。重複使用 QUIC 連線時，各 UDP 流仍各自持有目的地。
+TCP 建立流時宣告目的地。UDP 建立流時只傳送 UDP 類型位元組，READY 表示遠端出口可用。每個用戶端來源可以透過同一條 UDP 流存取多個目的地。上傳封包攜帶目的地位址，下載封包攜帶回覆來源位址。TLS 使用兩位元組長度前綴，QUIC 以個別控制串流維持各 UDP 流，DATAGRAM 依流和封包 ID 分片並限制重組大小。訊框長度、QUIC 重組預算和分片總長度均包含位址。TLS 訊框截斷會結束流，無效位址只會捨棄該封包。
 
 分享連結欄位與執行環境變數見 [Nowhere 節點參考](../reference/nodes.md#nowherenw3)。
 

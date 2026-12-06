@@ -22,16 +22,16 @@ impl NowhereCarrier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NowhereCipher {
-    #[default]
     ChaCha,
+    #[default]
     Aes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NowhereGrade {
-    #[default]
     Full,
+    #[default]
     Core,
 }
 

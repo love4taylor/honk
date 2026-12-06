@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use async_trait::async_trait;
 use bytes::Buf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time::timeout;
 
 use super::{Client, morph, wire};
-use crate::proxy::{FramePoison, PacketTransport};
+use crate::proxy::{FrameInterrupted, FramePoison, PacketTransport};
 
 mod policy;
 mod stream;
@@ -75,22 +75,45 @@ impl Client {
     }
 }
 
+const READ_FAILED: u8 = 1;
+const WRITE_INTERRUPTED: u8 = 2;
+
 pub(super) struct Udp<S: AsyncRead + AsyncWrite + Unpin + Send + 'static = Stream> {
     reader: Mutex<Reader<ReadHalf<S>>>,
     writer: Arc<Mutex<WriteHalf<S>>>,
     poison: FramePoison,
     terminal: AtomicU8,
-    target: SocketAddr,
+    interrupted: Notify,
+    target: wire::UdpTarget,
     reading: Arc<AtomicBool>,
     writing: Arc<AtomicBool>,
     shutdown: std::time::Duration,
     scope: crate::runtime::TaskScope,
 }
 
+struct WakeReaderOnTornFrame<'a> {
+    poison: &'a FramePoison,
+    terminal: &'a AtomicU8,
+    interrupted: &'a Notify,
+}
+
+impl Drop for WakeReaderOnTornFrame<'_> {
+    fn drop(&mut self) {
+        if self.poison.is_set()
+            && self
+                .terminal
+                .compare_exchange(0, WRITE_INTERRUPTED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.interrupted.notify_waiters();
+        }
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> std::fmt::Debug for Udp<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NowhereTlsUdp")
-            .field("target", &self.target)
+            .field("target", &self.target.addr)
             .finish()
     }
 }
@@ -98,7 +121,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> std::fmt::Debug for Udp
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Udp<S> {
     pub(super) fn new(
         stream: S,
-        target: SocketAddr,
+        target: wire::UdpTarget,
         shutdown: std::time::Duration,
         scope: crate::runtime::TaskScope,
     ) -> Self {
@@ -111,6 +134,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Udp<S> {
             writer: Arc::new(Mutex::new(writer)),
             poison: FramePoison::default(),
             terminal: AtomicU8::new(0),
+            interrupted: Notify::new(),
             target,
             reading,
             writing: Arc::new(AtomicBool::new(false)),
@@ -121,47 +145,74 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Udp<S> {
     pub(super) fn partial_frame(&self) -> [Arc<AtomicBool>; 2] {
         [Arc::clone(&self.reading), Arc::clone(&self.writing)]
     }
-    pub(super) async fn write_packet(&self, data: &[u8]) -> io::Result<()> {
-        if data.len() > u16::MAX as usize {
-            return Err(crate::proxy::PacketRejection::InvalidSize.into());
-        }
+    pub(super) async fn write_packet(
+        &self,
+        destination: Option<(SocketAddr, Option<&str>)>,
+        data: &[u8],
+        admitted: Option<&AtomicBool>,
+    ) -> io::Result<()> {
+        let mut prefix = [0; 2 + wire::ADDRESS_MAX];
+        let address = prefix.last_chunk_mut::<{ wire::ADDRESS_MAX }>().unwrap();
+        let address_len = self
+            .target
+            .body_address(destination, data.len(), address)?
+            .len();
+        prefix[..2].copy_from_slice(&((address_len + data.len()) as u16).to_be_bytes());
         let mut writer = self.writer.lock().await;
-        self.check()?;
-        let frame = self.poison.begin(None)?;
+        self.check_terminal()?;
+        let frame = self.poison.begin(admitted)?;
+        let _wake_reader = WakeReaderOnTornFrame {
+            poison: &self.poison,
+            terminal: &self.terminal,
+            interrupted: &self.interrupted,
+        };
         self.writing.store(true, Ordering::Release);
-        let header = (data.len() as u16).to_be_bytes();
-        let mut packet = Buf::chain(&header[..], data);
+        let mut packet = Buf::chain(&prefix[..2 + address_len], data);
         writer.write_all_buf(&mut packet).await?;
         writer.flush().await?;
         frame.complete();
         self.writing.store(false, Ordering::Release);
         Ok(())
     }
+
+    pub(super) fn frame_stream_torn(&self) -> bool {
+        self.terminal.load(Ordering::Acquire) == WRITE_INTERRUPTED
+    }
+
     pub(super) async fn read_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let mut reader = self.reader.lock().await;
-        self.check()?;
-        let len = match reader.read_packet().await {
-            Ok(len) => len,
-            Err(error) => {
-                self.terminal.store(1, Ordering::Release);
+        let interrupted = self.interrupted.notified();
+        tokio::pin!(interrupted);
+        self.check_terminal()?;
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = &mut interrupted => return Err(FrameInterrupted.into()),
+                result = reader.read_packet() => result,
+            };
+            if let Err(error) = result {
+                if self
+                    .terminal
+                    .compare_exchange(0, READ_FAILED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    self.check_terminal()?;
+                }
                 return Err(error);
             }
-        };
-        if len > buf.len() {
-            return Err(crate::proxy::PacketRejection::InvalidSize.into());
+            if let Some(reply) = self.target.copy_reply(&reader.payload, buf) {
+                return Ok(reply);
+            }
+            tokio::task::consume_budget().await;
         }
-        buf[..len].copy_from_slice(&reader.payload);
-        Ok((len, self.target))
     }
-    fn terminal_error(&self) -> io::Error {
-        io::ErrorKind::ConnectionAborted.into()
-    }
-    fn check(&self) -> io::Result<()> {
-        if self.terminal.load(Ordering::Acquire) != 0 {
-            return Err(self.terminal_error());
+
+    fn check_terminal(&self) -> io::Result<()> {
+        match self.terminal.load(Ordering::Acquire) {
+            WRITE_INTERRUPTED => Err(FrameInterrupted.into()),
+            READ_FAILED => Err(io::ErrorKind::ConnectionAborted.into()),
+            _ => Ok(()),
         }
-        self.poison.check()?;
-        Ok(())
     }
 }
 
@@ -178,13 +229,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Drop for Udp<S> {
 #[async_trait]
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PacketTransport for Udp<S> {
     fn relay_addr(&self) -> SocketAddr {
-        self.target
+        self.target.addr
     }
     async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.write_packet(data).await
+        self.write_packet(None, data, None).await
     }
     async fn send_packet_confirmed(&self, data: &[u8]) -> io::Result<()> {
-        self.write_packet(data).await
+        self.write_packet(None, data, None).await
     }
     async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         self.read_packet(buf).await
@@ -265,6 +316,35 @@ impl<R: tokio::io::AsyncRead + Unpin> Reader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn uot_skips_bad_addresses_and_oversized_replies_at_frame_boundaries() {
+        let (stream, mut peer) = tokio::io::duplex(128);
+        let target =
+            wire::UdpTarget::new("127.0.0.1:53".parse().unwrap(), Some("dns.example")).unwrap();
+        let udp = Udp::new(
+            stream,
+            target,
+            std::time::Duration::from_secs(1),
+            Default::default(),
+        );
+        for body in [
+            &[4, 0][..],
+            &[1, 127, 0, 0, 1, 0, 0][..],
+            b"\x03\x0bbad.example\x00\x35",
+            &[1, 127, 0, 0, 2, 0, 53, 1, 2][..],
+            &[1, 127, 0, 0, 2, 0, 53, 3][..],
+        ] {
+            peer.write_u16(body.len() as u16).await.unwrap();
+            peer.write_all(body).await.unwrap();
+        }
+        let mut buf = [0; 1];
+        let (len, source) = udp.recv_packet(&mut buf).await.unwrap();
+        assert_eq!(
+            (len, source, buf),
+            (1, "127.0.0.2:53".parse().unwrap(), [3])
+        );
+    }
 
     #[tokio::test]
     async fn uot_read_resumes_partial_header_and_payload_after_cancellation() {
@@ -363,7 +443,7 @@ mod stage_tests {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             tokio::net::TcpStream::connect(address).await
         };
-        let request = wire::request("127.0.0.1:443".parse().unwrap(), None, false).unwrap();
+        let request = wire::request("127.0.0.1:443".parse().unwrap(), None).unwrap();
         let stream = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             client.tls_flow_dial(&request, dial),

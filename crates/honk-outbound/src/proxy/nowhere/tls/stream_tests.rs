@@ -395,14 +395,14 @@ async fn udp_send_drains_ciphertext_with_an_independent_pending_receiver() {
         let (client, mut peer, control) = connected().await;
         let udp = Arc::new(super::Udp::new(
             client,
-            "127.0.0.1:53".parse().unwrap(),
+            super::wire::UdpTarget::new("127.0.0.1:53".parse().unwrap(), None).unwrap(),
             Duration::from_secs(1),
             crate::runtime::TaskScope::default(),
         ));
         udp.send_packet_confirmed(b"first").await.unwrap();
-        let mut frame = [0; 7];
+        let mut frame = [0; 14];
         peer.read_exact(&mut frame).await.unwrap();
-        assert_eq!(&frame, b"\x00\x05first");
+        assert_eq!(&frame, b"\x00\x0c\x01\x7f\x00\x00\x01\x00\x35first");
 
         let (ready, waiting) = tokio::sync::oneshot::channel();
         let receiver = tokio::spawn({
@@ -432,7 +432,7 @@ async fn udp_send_drains_ciphertext_with_an_independent_pending_receiver() {
         control.write_mode(WriteMode::Ready);
         sender.await.unwrap().unwrap();
         peer.read_exact(&mut frame).await.unwrap();
-        assert_eq!(&frame, b"\x00\x05later");
+        assert_eq!(&frame, b"\x00\x0c\x01\x7f\x00\x00\x01\x00\x35later");
         receiver.abort();
         assert!(receiver.await.unwrap_err().is_cancelled());
     })
@@ -445,18 +445,24 @@ async fn udp_cancelled_flush_poison_prevents_a_later_frame() {
         let (client, mut peer, control) = connected().await;
         let udp = super::Udp::new(
             client,
-            "127.0.0.1:53".parse().unwrap(),
+            super::wire::UdpTarget::new("127.0.0.1:53".parse().unwrap(), None).unwrap(),
             Duration::from_secs(1),
             crate::runtime::TaskScope::default(),
         );
         udp.send_packet_confirmed(b"first").await.unwrap();
-        let mut frame = [0; 7];
+        let mut frame = [0; 14];
         peer.read_exact(&mut frame).await.unwrap();
-        assert_eq!(&frame, b"\x00\x05first");
+        assert_eq!(&frame, b"\x00\x0c\x01\x7f\x00\x00\x01\x00\x35first");
+        let mut data = [0; 8];
+        let mut recv = Box::pin(udp.recv_packet(&mut data));
+        assert_pending(recv.as_mut()).await;
         control.write_mode(WriteMode::Pending);
         let mut send = Box::pin(udp.send_packet(b"cancel"));
         assert_pending(send.as_mut()).await;
+        assert_pending(recv.as_mut()).await;
+        assert!(!udp.frame_stream_torn());
         drop(send);
+        assert!(crate::proxy::is_frame_interrupted(&recv.await.unwrap_err()));
         control.write_mode(WriteMode::Ready);
         let error = udp.send_packet(b"later").await.unwrap_err();
         assert!(
@@ -465,6 +471,9 @@ async fn udp_cancelled_flush_poison_prevents_a_later_frame() {
                 .unwrap()
                 .is::<crate::proxy::FrameInterrupted>()
         );
+        assert!(udp.frame_stream_torn());
+        let error = udp.recv_packet(&mut [0; 8]).await.unwrap_err();
+        assert!(crate::proxy::is_frame_interrupted(&error));
         assert!(udp.partial_frame()[1].load(std::sync::atomic::Ordering::Acquire));
     })
     .await;

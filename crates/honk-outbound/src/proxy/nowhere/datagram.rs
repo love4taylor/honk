@@ -223,24 +223,26 @@ pub(super) fn flow_id(raw_stream_id: u64) -> anyhow::Result<u32> {
     Ok(id as u32)
 }
 
-pub(super) fn fragments(
+pub(super) fn fragments<'a>(
     flow: u32,
     packet: u32,
-    data: &[u8],
+    address: &'a [u8],
+    data: &'a [u8],
     mtu: usize,
-) -> std::io::Result<Fragments<'_>> {
+) -> std::io::Result<Fragments<'a>> {
     use crate::proxy::PacketRejection;
-    if data.len() > 65535 {
+    let body_len = address.len() + data.len();
+    if body_len > super::wire::UDP_BODY_MAX {
         return Err(PacketRejection::InvalidSize.into());
     }
-    let (capacity, count) = if mtu >= 4 && data.len() <= mtu - 4 {
-        (data.len(), 1)
+    let (capacity, count) = if mtu >= 4 && body_len <= mtu - 4 {
+        (body_len, 1)
     } else {
         let capacity = mtu
             .checked_sub(12)
             .filter(|capacity| *capacity != 0)
             .ok_or(PacketRejection::InvalidSize)?;
-        let count = data.len().div_ceil(capacity);
+        let count = body_len.div_ceil(capacity);
         if !(2..=255).contains(&count) || packet == 0 {
             return Err(PacketRejection::InvalidSize.into());
         }
@@ -249,7 +251,9 @@ pub(super) fn fragments(
     Ok(Fragments {
         flow,
         packet,
+        address,
         data,
+        body_len,
         capacity,
         count,
         next: 0,
@@ -259,7 +263,9 @@ pub(super) fn fragments(
 pub(super) struct Fragments<'a> {
     flow: u32,
     packet: u32,
+    address: &'a [u8],
     data: &'a [u8],
+    body_len: usize,
     capacity: usize,
     count: u8,
     next: u8,
@@ -274,21 +280,23 @@ impl Iterator for Fragments<'_> {
         }
         let index = self.next;
         self.next += 1;
-        if self.count == 1 {
-            let mut out = bytes::BytesMut::with_capacity(4 + self.data.len());
-            out.extend_from_slice(&self.flow.to_be_bytes());
-            out.extend_from_slice(self.data);
-            return Some(out.freeze());
-        }
         let start = index as usize * self.capacity;
-        let end = self.data.len().min(start + self.capacity);
-        let chunk = &self.data[start..end];
-        let mut out = Vec::with_capacity(12 + chunk.len());
-        out.extend_from_slice(&(self.flow | 0x4000_0000).to_be_bytes());
-        out.extend_from_slice(&self.packet.to_be_bytes());
-        out.extend_from_slice(&[index, self.count]);
-        out.extend_from_slice(&(self.data.len() as u16).to_be_bytes());
-        out.extend_from_slice(chunk);
+        let end = self.body_len.min(start + self.capacity);
+        let header_len = if self.count == 1 { 4 } else { 12 };
+        let mut out = Vec::with_capacity(header_len + end - start);
+        if self.count == 1 {
+            out.extend_from_slice(&self.flow.to_be_bytes());
+        } else {
+            out.extend_from_slice(&(self.flow | 0x4000_0000).to_be_bytes());
+            out.extend_from_slice(&self.packet.to_be_bytes());
+            out.extend_from_slice(&[index, self.count]);
+            out.extend_from_slice(&(self.body_len as u16).to_be_bytes());
+        }
+        let address_len = self.address.len();
+        out.extend_from_slice(&self.address[start.min(address_len)..end.min(address_len)]);
+        out.extend_from_slice(
+            &self.data[start.saturating_sub(address_len)..end.saturating_sub(address_len)],
+        );
         Some(out.into())
     }
 
@@ -318,7 +326,7 @@ mod tests {
         assert_eq!(budget.available_permits(), 10000);
 
         let payload = vec![0x55; 3500];
-        let mut frames = fragments(2, 1, &payload, 1200).unwrap();
+        let mut frames = fragments(2, 1, &[], &payload, 1200).unwrap();
         let frame = frames.next().unwrap();
         let payload_ptr = frame[12..].as_ptr();
         assert!(assembly.receive(frame, &budget).is_none());
@@ -348,7 +356,10 @@ mod tests {
         let budget = Arc::new(Semaphore::new(10000));
         let mut assembly = Reassembly::default();
         let payload = [0x55; 2000];
-        let frame = fragments(2, 1, &payload, 1200).unwrap().next().unwrap();
+        let frame = fragments(2, 1, &[], &payload, 1200)
+            .unwrap()
+            .next()
+            .unwrap();
         assert!(assembly.receive(frame, &budget).is_none());
         tokio::time::advance(Duration::from_secs(10)).await;
         assembly.expire(Instant::now());
@@ -398,10 +409,16 @@ mod tests {
         let mut assembly = Reassembly::default();
         let payload = [0x55; 65535];
         for flow in 1..=16 {
-            let frame = fragments(flow, 1, &payload, 1200).unwrap().next().unwrap();
+            let frame = fragments(flow, 1, &[], &payload, 1200)
+                .unwrap()
+                .next()
+                .unwrap();
             assert!(assembly.receive(frame, &budget).is_none());
         }
-        let frame = fragments(17, 1, &payload, 1200).unwrap().next().unwrap();
+        let frame = fragments(17, 1, &[], &payload, 1200)
+            .unwrap()
+            .next()
+            .unwrap();
         assert!(assembly.receive(frame, &budget).is_none());
         assert_eq!(assembly.packets.len(), 16);
         assert_eq!(assembly.reserved_bytes, 16 * 65535);

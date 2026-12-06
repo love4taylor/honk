@@ -88,27 +88,20 @@ fn environment_defaults_limits_and_carrier_specific_policy() {
 #[test]
 fn targets_and_flow_ids_match_nw3_layouts() {
     assert_eq!(
-        wire::request("192.0.2.1:443".parse().unwrap(), None, false)
+        wire::request("192.0.2.1:443".parse().unwrap(), None)
             .unwrap()
             .as_ref(),
         &[0, 1, 192, 0, 2, 1, 1, 187]
     );
-    assert_eq!(
-        wire::request("192.0.2.1:53".parse().unwrap(), Some("dns.example"), true)
-            .unwrap()
-            .as_ref(),
-        [vec![1, 3, 11], b"dns.example".to_vec(), vec![0, 53]]
-            .concat()
-            .as_slice()
-    );
-    assert!(wire::request("192.0.2.1:0".parse().unwrap(), None, false).is_err());
+    assert_eq!(wire::UDP_REQUEST, &[1]);
+    assert!(wire::request("192.0.2.1:0".parse().unwrap(), None).is_err());
     for name in [
         "bad..example",
         "-bad.example",
         "bad_.example",
         "bad.example.",
     ] {
-        assert!(wire::request("127.0.0.1:53".parse().unwrap(), Some(name), true).is_err());
+        assert!(wire::UdpTarget::new("127.0.0.1:53".parse().unwrap(), Some(name)).is_err());
     }
     assert_eq!(datagram::flow_id(0).unwrap(), 1);
     assert_eq!(datagram::flow_id(4).unwrap(), 2);
@@ -122,18 +115,18 @@ fn targets_and_flow_ids_match_nw3_layouts() {
 fn request_stack_encoder_preserves_official_ascii_domain_bytes() {
     let target = "[2001:db8::1]:65535".parse().unwrap();
     assert_eq!(
-        wire::request(target, None, true).unwrap().as_ref(),
+        wire::request(target, None).unwrap().as_ref(),
         &[
-            1, 4, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255
+            0, 4, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255
         ]
     );
-    let request = wire::request(target, Some("DNS.Example"), false).unwrap();
+    let request = wire::request(target, Some("DNS.Example")).unwrap();
     assert_eq!(&request[..3], &[0, 3, 11]);
     assert_eq!(&request[3..14], b"DNS.Example");
     assert_eq!(&request[14..], &[255, 255]);
-    assert!(wire::request(target, Some("bücher.example"), true).is_err());
+    assert!(wire::request(target, Some("bücher.example")).is_err());
     for domain in ["127.0.0.1", "1.2.3", "xn--bcher-kva.example"] {
-        let request = wire::request(target, Some(domain), true).unwrap();
+        let request = wire::request(target, Some(domain)).unwrap();
         assert_eq!(&request[3..request.len() - 2], domain.as_bytes());
     }
     let domain = [
@@ -144,13 +137,61 @@ fn request_stack_encoder_preserves_official_ascii_domain_bytes() {
     ]
     .join(".");
     assert_eq!(domain.len(), 253);
-    let request = wire::request(target, Some(&domain), true).unwrap();
+    let request = wire::request(target, Some(&domain)).unwrap();
     assert_eq!(request.len(), 258);
-    assert_eq!(&request[..3], &[1, 3, 253]);
+    assert_eq!(&request[..3], &[0, 3, 253]);
     assert_eq!(&request[3..256], domain.as_bytes());
     assert_eq!(&request[256..], &[255, 255]);
-    assert!(wire::request(target, Some(&format!("{domain}a")), true).is_err());
-    assert!(wire::request(target, Some(&format!("{}.example", "a".repeat(64))), true).is_err());
+    assert!(wire::request(target, Some(&format!("{domain}a"))).is_err());
+    assert!(wire::request(target, Some(&format!("{}.example", "a".repeat(64)))).is_err());
+}
+
+#[test]
+fn udp_address_limit_and_domain_reply_projection() {
+    let addr = "192.0.2.1:53".parse().unwrap();
+    let target = wire::UdpTarget::new(addr, Some("DNS.Example")).unwrap();
+    let mut address = [0; wire::ADDRESS_MAX];
+    let wire = target.body_address(None, 65520, &mut address).unwrap();
+    assert_eq!(wire, b"\x03\x0bDNS.Example\x00\x35");
+    let mut buf = [0; 2];
+    assert_eq!(
+        target.copy_reply(b"\x03\x0bdns.example\x00\x35", &mut buf),
+        Some((0, addr))
+    );
+    for bad in [
+        &b"\x03\x0bBAD.example\x00\x35"[..],
+        b"\x03\x0bDNS.Example\x00\x00",
+        b"\x01\x7f\x00",
+        b"\x01\x7f\x00\x00\x01\x00\x35big",
+    ] {
+        assert!(target.copy_reply(bad, &mut buf).is_none());
+    }
+    assert!(target.body_address(None, 65521, &mut address).is_err());
+    let other_addr = "192.0.2.2:53".parse().unwrap();
+    assert_eq!(
+        target
+            .body_address(Some((other_addr, Some("DNS.Example"))), 0, &mut address)
+            .unwrap(),
+        &[1, 192, 0, 2, 2, 0, 53],
+    );
+}
+
+#[test]
+fn quic_fragment_total_length_includes_address_and_can_split_it() {
+    let addr = [
+        3, 11, b'D', b'N', b'S', b'.', b'E', b'x', b'a', b'm', b'p', b'l', b'e', 0, 53,
+    ];
+    let data = [0xab; 5];
+    let frames: Vec<_> = datagram::fragments(1, 2, &addr, &data, 17)
+        .unwrap()
+        .collect();
+    assert_eq!(frames.len(), 4);
+    let mut body = Vec::new();
+    for frame in frames {
+        assert_eq!(&frame[10..12], &[0, 20]);
+        body.extend_from_slice(&frame[12..]);
+    }
+    assert_eq!(body, [&addr[..], &data].concat());
 }
 
 #[tokio::test]
@@ -174,7 +215,9 @@ async fn fragmentation_out_of_order_duplicates_conflicts_and_budget_cleanup() {
     let budget = Arc::new(Semaphore::new(10000));
     let mut assembly = datagram::Reassembly::default();
     let payload = vec![0x55; 3500];
-    let frames: Vec<_> = datagram::fragments(2, 1, &payload, 1200).unwrap().collect();
+    let frames: Vec<_> = datagram::fragments(2, 1, &[], &payload, 1200)
+        .unwrap()
+        .collect();
     assert_eq!(frames.len(), 3);
     assert!(assembly.receive(frames[2].clone(), &budget).is_none());
     assert_eq!(budget.available_permits(), 6500);
@@ -200,7 +243,7 @@ async fn fragmentation_out_of_order_duplicates_conflicts_and_budget_cleanup() {
     assert!(empty.bytes.is_empty());
     assert_eq!(budget.available_permits(), 9999);
     drop(empty);
-    assert!(datagram::fragments(2, 1, &vec![0; 65536], 1200).is_err());
+    assert!(datagram::fragments(2, 1, &[], &vec![0; 65536], 1200).is_err());
     let small = Arc::new(Semaphore::new(100));
     assert!(assembly.receive(frames[0].clone(), &small).is_none());
     assert_eq!(small.available_permits(), 100);
@@ -211,10 +254,10 @@ async fn reassembly_expiry_preserves_each_packets_original_deadline() {
     use tokio::sync::Semaphore;
     let budget = Arc::new(Semaphore::new(10000));
     let mut assembly = datagram::Reassembly::default();
-    let first: Vec<_> = datagram::fragments(2, 1, &[1; 2000], 1200)
+    let first: Vec<_> = datagram::fragments(2, 1, &[], &[1; 2000], 1200)
         .unwrap()
         .collect();
-    let second: Vec<_> = datagram::fragments(2, 2, &[2; 2000], 1200)
+    let second: Vec<_> = datagram::fragments(2, 2, &[], &[2; 2000], 1200)
         .unwrap()
         .collect();
     assert!(assembly.receive(first[0].clone(), &budget).is_none());
@@ -248,7 +291,9 @@ fn reassembly_maximum_fragment_count_counts_only_unique_parts() {
     let budget = Arc::new(Semaphore::new(65535));
     let mut assembly = datagram::Reassembly::default();
     let payload: Vec<_> = (0..65535).map(|i| i as u8).collect();
-    let frames: Vec<_> = datagram::fragments(2, 1, &payload, 270).unwrap().collect();
+    let frames: Vec<_> = datagram::fragments(2, 1, &[], &payload, 270)
+        .unwrap()
+        .collect();
     assert_eq!(frames.len(), 255);
     for frame in frames.iter().skip(1).rev() {
         assert!(assembly.receive(frame.clone(), &budget).is_none());
@@ -263,7 +308,7 @@ fn reassembly_maximum_fragment_count_counts_only_unique_parts() {
 
 #[test]
 fn fragment_iterator_preserves_wire_bytes_and_exact_remaining_count() {
-    let mut data = datagram::fragments(0x01020304, 0, b"abc", 7).unwrap();
+    let mut data = datagram::fragments(0x01020304, 0, &[], b"abc", 7).unwrap();
     assert_eq!(data.len(), 1);
     assert_eq!(data.size_hint(), (1, Some(1)));
     assert_eq!(
@@ -272,10 +317,10 @@ fn fragment_iterator_preserves_wire_bytes_and_exact_remaining_count() {
     );
     assert_eq!(data.len(), 0);
     assert!(data.next().is_none());
-    let empty: Vec<_> = datagram::fragments(2, 0, b"", 4).unwrap().collect();
+    let empty: Vec<_> = datagram::fragments(2, 0, &[], b"", 4).unwrap().collect();
     assert_eq!(empty[0].as_ref(), &[0, 0, 0, 2]);
     let payload = [0x55; 65535];
-    let mut fragments = datagram::fragments(2, 0x01020304, &payload, 270).unwrap();
+    let mut fragments = datagram::fragments(2, 0x01020304, &[], &payload, 270).unwrap();
     assert_eq!(fragments.len(), 255);
     let mut recovered = Vec::new();
     for index in 0..255 {
@@ -291,7 +336,7 @@ fn fragment_iterator_preserves_wire_bytes_and_exact_remaining_count() {
     assert!(fragments.next().is_none());
     assert!(fragments.next().is_none());
     for (size, mtu, packet) in [(65536, 1200, 1), (13, 12, 1), (256, 13, 1), (20, 16, 0)] {
-        assert!(datagram::fragments(2, packet, &vec![0; size], mtu).is_err());
+        assert!(datagram::fragments(2, packet, &[], &vec![0; size], mtu).is_err());
     }
 }
 
@@ -299,15 +344,6 @@ pub(super) async fn independent_tls_peer(
     code: u8,
     alpn: bool,
     udp: Option<bool>,
-) -> (Node, tokio::task::JoinHandle<Vec<u8>>) {
-    independent_tls_peer_with_reply(code, alpn, udp, false).await
-}
-
-pub(super) async fn independent_tls_peer_with_reply(
-    code: u8,
-    alpn: bool,
-    udp: Option<bool>,
-    prior_reply: bool,
 ) -> (Node, tokio::task::JoinHandle<Vec<u8>>) {
     use boring::pkey::PKey;
     use boring::ssl::{AlpnError, SslAcceptor, SslMethod, SslVersion};
@@ -345,7 +381,8 @@ pub(super) async fn independent_tls_peer_with_reply(
             Err(_) => return Vec::new(),
         };
         let mut request = [0; 24];
-        if tls.read_exact(&mut request).await.is_err() {
+        let request_len = if udp.is_some() { 17 } else { 24 };
+        if tls.read_exact(&mut request[..request_len]).await.is_err() {
             return Vec::new();
         }
         let mut exporter = [0; 32];
@@ -358,31 +395,31 @@ pub(super) async fn independent_tls_peer_with_reply(
         let key = wire::hmac(&root, b"vector-authentication\x01");
         let tag = wire::hmac(&key, &[vec![1], exporter.to_vec()].concat());
         assert_eq!(&request[..16], &tag[..16]);
-        assert_eq!(
-            &request[16..],
-            &[u8::from(udp.is_some()), 1, 192, 0, 2, 1, 1, 187]
-        );
+        if udp.is_some() {
+            assert_eq!(&request[16..request_len], &[1]);
+        } else {
+            assert_eq!(&request[16..], &[0, 1, 192, 0, 2, 1, 1, 187]);
+        }
         tls.write_all(&[code]).await.unwrap();
         tls.flush().await.unwrap();
         if let Some(torn) = udp {
-            if prior_reply {
-                tls.write_all(&[0, 0]).await.unwrap();
-            }
             tls.write_all(&[0]).await.unwrap();
             tls.flush().await.unwrap();
-            if torn {
-                tokio::time::sleep(if prior_reply {
-                    Duration::from_secs(2)
-                } else {
-                    Duration::from_millis(150)
-                })
-                .await;
-            }
-            let _ = tls
-                .write_all(&[0, 0, 5, b'h', b'e', b'l', b'l', b'o'])
-                .await;
-            let _ = tls.flush().await;
             let mut response = Vec::new();
+            if torn {
+                // Wait for the client to cancel its read and send a packet before finishing the frame.
+                let mut length = [0; 2];
+                tls.read_exact(&mut length).await.unwrap();
+                response.extend_from_slice(&length);
+                response.resize(2 + usize::from(u16::from_be_bytes(length)), 0);
+                tls.read_exact(&mut response[2..]).await.unwrap();
+            }
+            tls.write_all(
+                b"\x07\x01\xc0\x00\x02\x01\x01\xbb\x00\x0c\x01\xc0\x00\x02\x01\x01\xbbhello",
+            )
+            .await
+            .unwrap();
+            tls.flush().await.unwrap();
             let _ = tls.read_to_end(&mut response).await;
             return response;
         }
@@ -508,9 +545,9 @@ async fn tls_udp_empty_packets_and_interrupted_frames() {
         assert_eq!(
             response,
             if torn {
-                [vec![0, 18], b"after cancellation".to_vec()].concat()
+                b"\x00\x19\x01\xc0\x00\x02\x01\x01\xbbafter cancellation".to_vec()
             } else {
-                vec![0, 0]
+                b"\x00\x07\x01\xc0\x00\x02\x01\x01\xbb".to_vec()
             }
         );
     }
